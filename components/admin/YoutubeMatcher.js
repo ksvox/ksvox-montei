@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { addDoc, collection, doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { api, db } from '../../lib/firebaseClient';
 import { Modal } from '../ui';
-import { hasYoutube } from '../../lib/showcaseTags';
+import { hasYoutube, releaseFromTitle } from '../../lib/showcaseTags';
 
 const url = (id) => `https://www.youtube.com/watch?v=${id}`;
 
@@ -13,6 +13,8 @@ export default function YoutubeMatcher({ open, onClose, songs, onSaved, onAdded 
   const [done, setDone] = useState({}); // songId -> 'ok' | 'skip'
   const [extra, setExtra] = useState(null); // 門弟アプリに未登録のYouTube曲
   const [added, setAdded] = useState({});
+  const [urlText, setUrlText] = useState('');
+  const [urlRes, setUrlRes] = useState(null); // URLから読み込んだ新曲 { videos, skipped, notes }
 
   const todo = songs.filter((s) => !hasYoutube(s));
 
@@ -53,10 +55,30 @@ export default function YoutubeMatcher({ open, onClose, songs, onSaved, onAdded 
     setBusy('');
   }
 
+  // URLを貼って取り込む(チャンネルの一覧に載らない新曲用)
+  async function readUrls() {
+    if (!urlText.trim()) { alert('YouTubeのアドレスを貼ってください。'); return; }
+    setBusy('urls'); setUrlRes(null);
+    try {
+      const r = await api('/api/admin/youtube-match', { mode: 'urls', urls: urlText, allSongs: songs.map((s) => ({ title: s.title, youtubeId: s.youtubeId || '' })) });
+      setUrlRes(r);
+    } catch (e) { alert(e.message); }
+    setBusy('');
+  }
+
+  async function addAllUrl() {
+    const list = (urlRes?.videos || []).filter((v) => !added[v.videoId]);
+    if (!list.length) return;
+    if (!confirm(`${list.length}曲を「準備中」としてまとめて登録しますか?`)) return;
+    setBusy('addallurl');
+    for (const v of list) await addSong(v);
+    setBusy('');
+  }
+
   // 準備中として登録(門弟アプリの楽曲検索とショーケースには出ない)
   async function addSong(v) {
     try {
-      const data = { title: v.title, recommended: false, easy: false, songUrl: '', genres: [], vocal: '', moods: [], range: '',
+      const data = { title: v.title, release: releaseFromTitle(v.title), recommended: false, easy: false, songUrl: '', genres: [], vocal: '', moods: [], range: '',
         sounds: [], vibes: [], tempo: '', youtubeUrl: url(v.videoId), youtubeId: v.videoId, draft: true, hasPdf: false };
       const ref = await addDoc(collection(db, 'songs'), { ...data, createdAt: serverTimestamp() });
       onAdded && onAdded({ id: ref.id, ...data });
@@ -73,7 +95,7 @@ export default function YoutubeMatcher({ open, onClose, songs, onSaved, onAdded 
     setBusy('');
   }
 
-  function close() { setRes(null); setDone({}); setExtra(null); setAdded({}); onClose(); }
+  function close() { setRes(null); setDone({}); setExtra(null); setAdded({}); setUrlRes(null); setUrlText(''); onClose(); }
 
   return (
     <Modal open={open} onClose={close} title="YouTube自動照合" wide>
@@ -114,6 +136,40 @@ export default function YoutubeMatcher({ open, onClose, songs, onSaved, onAdded 
           </ul>
         </div>
       )}
+
+      <div className="border-t border-ks-border mt-6 pt-4">
+        <p className="text-sm font-bold mb-1">URLを貼って取り込む(新曲が自動で出てこない時)</p>
+        <p className="text-xs text-ks-sub mb-2">YouTubeで、新しいEPの「再生リスト」のアドレス(…list=…)か、曲ごとの動画のアドレスを貼ってください。複数は改行で並べて貼れます。取り込んだ曲は「準備中」になり、楽曲検索とショーケースには出ません。</p>
+        <textarea className="w-full border border-ks-border rounded-lg px-3 py-2 text-sm bg-white mb-2" rows={4} value={urlText} onChange={(e) => setUrlText(e.target.value)} placeholder={'https://www.youtube.com/playlist?list=…\nhttps://www.youtube.com/watch?v=…'} />
+        <button className="btn btn-ghost w-full mb-3" disabled={!!busy} onClick={readUrls}>{busy === 'urls' ? '読み込んでいます…' : 'URLから読み込む'}</button>
+        {urlRes && (
+          <div className="mb-2">
+            {(urlRes.notes || []).map((n, i) => <p key={i} className="text-xs text-red-700 mb-1 break-all">{n}</p>)}
+            {urlRes.skipped?.length > 0 && (
+              <p className="text-xs text-ks-sub mb-2 whitespace-pre-wrap">{`登録済みのためとばした曲:${urlRes.skipped.length}曲\n` + urlRes.skipped.map((x) => `・${x.title}(${x.reason})`).join('\n')}</p>
+            )}
+            {!urlRes.videos?.length && <p className="text-sm text-ks-sub text-center py-2">新しく登録する曲はありませんでした。</p>}
+            {urlRes.videos?.length > 0 && (
+              <div>
+                <button className="btn btn-dark btn-sm w-full mb-3" disabled={!!busy} onClick={addAllUrl}>{busy === 'addallurl' ? '登録中…' : `${urlRes.videos.filter((v) => !added[v.videoId]).length}曲をまとめて「準備中」で登録`}</button>
+                <ul className="card divide-y divide-ks-border">
+                  {urlRes.videos.map((v) => (
+                    <li key={v.videoId} className={`flex items-center gap-2 p-2 ${added[v.videoId] ? 'opacity-50' : ''}`}>
+                      <img src={`https://i.ytimg.com/vi/${v.videoId}/default.jpg`} alt="" className="w-16 h-12 object-cover rounded shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm truncate">{v.title}</p>
+                        <a className="text-xs underline text-ks-sub" href={url(v.videoId)} target="_blank" rel="noreferrer">YouTubeで聴いて確認</a>
+                      </div>
+                      {added[v.videoId] ? <span className="text-xs font-bold text-ks-gold shrink-0">登録済</span>
+                        : <button className="btn btn-primary btn-sm shrink-0" disabled={!!busy} onClick={() => addSong(v)}>登録</button>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       <div className="border-t border-ks-border mt-6 pt-4">
         <p className="text-sm font-bold mb-1">門弟アプリに未登録の曲を取り込む</p>

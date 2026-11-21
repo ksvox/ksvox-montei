@@ -53,10 +53,88 @@ function score(songTitle, videoTitle) {
   return 0;
 }
 
+
+// ---- URLを貼って取り込む(チャンネルの一覧に新曲が載らない時用)----
+// 貼られたアドレスを「再生リスト」と「動画」に分ける(改行・スペース・カンマ区切りでOK)
+function parseUrls(text) {
+  const playlistIds = new Set(); const videoIds = new Set(); const bad = [];
+  for (const t of String(text || '').split(/[\s,、]+/).filter(Boolean)) {
+    const pl = /[?&]list=([A-Za-z0-9_-]{10,})/.exec(t);
+    const vd = /(?:youtu\.be\/|[?&]v=|embed\/|shorts\/|live\/)([A-Za-z0-9_-]{11})/.exec(t);
+    if (pl && !/^RD/.test(pl[1])) playlistIds.add(pl[1]); // RD…は自動で作られるミックス(関係ない曲が混ざる)なので動画のほうを使う
+    else if (vd) videoIds.add(vd[1]);
+    else if (/^(PL|OLAK5uy_|UU|FL)[A-Za-z0-9_-]{8,}$/.test(t)) playlistIds.add(t);
+    else if (/^[A-Za-z0-9_-]{11}$/.test(t)) videoIds.add(t);
+    else bad.push(t.length > 60 ? t.slice(0, 60) + '…' : t);
+  }
+  return { playlistIds: [...playlistIds].slice(0, 30), videoIds: [...videoIds].slice(0, 200), bad };
+}
+
+// 再生リストの曲を、曲順どおりに取得
+async function playlistVideos(playlistId, key) {
+  const items = []; let skipped = 0; let pageToken = '';
+  for (let n = 0; n < 6; n++) {
+    const j = await yt('playlistItems', { part: 'snippet', playlistId, maxResults: '50', ...(pageToken ? { pageToken } : {}) }, key);
+    for (const it of j.items || []) {
+      const id = it.snippet?.resourceId?.videoId; const title = decode(it.snippet?.title);
+      if (!id || /^(private|deleted) video$/i.test(title)) { skipped++; continue; }
+      items.push({ videoId: id, title });
+    }
+    pageToken = j.nextPageToken;
+    if (!pageToken) break;
+  }
+  return { items, skipped };
+}
+
+// 取得した動画から、すでに登録済みのものを除く
+function splitFound(found, all) {
+  const linked = new Set((all || []).map((s) => s.youtubeId).filter(Boolean));
+  const seen = new Set(); const videos = []; const skipped = [];
+  for (const v of found) {
+    if (seen.has(v.videoId)) continue;
+    seen.add(v.videoId);
+    if (linked.has(v.videoId)) { skipped.push({ title: v.title, reason: '登録済み(同じ動画)' }); continue; }
+    const same = (all || []).find((s) => norm(s.title) && norm(s.title) === norm(v.title));
+    if (same) { skipped.push({ title: v.title, reason: `同じ曲名が登録済み(${same.title})` }); continue; }
+    videos.push(v);
+  }
+  return { videos, skipped };
+}
+
 export default handle(async (req) => {
   await verifyRequest(req, { requireAdmin: true });
   const key = process.env.YOUTUBE_API_KEY;
   if (!key) throw new Error('サーバーの設定(YOUTUBE_API_KEY)が未登録です。');
+
+  // URLを貼って取り込む
+  if (req.body?.mode === 'urls') {
+    const { playlistIds, videoIds, bad } = parseUrls(req.body?.urls);
+    const notes = bad.map((t) => `アドレスとして読み取れませんでした:${t}`);
+    if (!playlistIds.length && !videoIds.length) return { videos: [], skipped: [], notes: notes.length ? notes : ['アドレスが入っていません。'] };
+    const found = [];
+    for (const pid of playlistIds) {
+      try {
+        const got = await playlistVideos(pid, key);
+        if (!got.items.length) notes.push(`再生リストに曲がありませんでした(非公開の可能性):${pid}`);
+        if (got.skipped) notes.push(`非公開・削除済みの動画を${got.skipped}件とばしました(${pid})`);
+        found.push(...got.items);
+      } catch (e) { if (e.status === 429) throw e; notes.push(`再生リストを読み込めませんでした(${pid}):${e.message}`); }
+    }
+    for (let i = 0; i < videoIds.length; i += 50) {
+      const chunk = videoIds.slice(i, i + 50);
+      try {
+        const j = await yt('videos', { part: 'snippet', id: chunk.join(',') }, key);
+        const got = new Map((j.items || []).map((it) => [it.id, decode(it.snippet?.title)]));
+        for (const id of chunk) {
+          if (got.has(id)) found.push({ videoId: id, title: got.get(id) });
+          else notes.push(`動画が見つかりませんでした(非公開・削除済み?):${id}`);
+        }
+      } catch (e) { if (e.status === 429) throw e; notes.push('動画を読み込めませんでした:' + e.message); }
+    }
+    const { videos, skipped } = splitFound(found, req.body?.allSongs);
+    return { videos, skipped, notes, total: found.length };
+  }
+
   const songs = (req.body?.songs || []).filter((s) => s && s.id && s.title);
 
   // 門弟アプリに未登録の曲(YouTubeにはあるが、どの曲とも結びつかないもの)
