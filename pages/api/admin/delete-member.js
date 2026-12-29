@@ -1,6 +1,6 @@
 import { adminAuth, adminDb, handle, verifyRequest } from '../../../lib/firebaseAdmin';
 
-// 名簿から削除:ログイン・プロフィール・カレンダー・保管庫・メッセージをまとめて削除
+// 名簿から削除:ログイン・プロフィール・カレンダー・保管庫・メッセージ・振り返り・調音診断結果をまとめて削除
 export default handle(async (req) => {
   const me = await verifyRequest(req, { requireAdmin: true });
   const email = String(req.body.email || '').toLowerCase();
@@ -19,6 +19,11 @@ export default handle(async (req) => {
     const others = await db.collection('roster').where('uid', '==', uid).get();
     for (const d of others.docs) await d.ref.delete();
     try { await adminAuth().deleteUser(uid); } catch (e) { if (e.code !== 'auth/user-not-found') throw e; }
+  }
+  // 振り返りと調音診断結果も一緒に消す(メールで結びついているため名簿削除の前に消す)
+  for (const col of ['reviews', 'koelogResults']) {
+    const docs = await db.collection(col).where('email', '==', email).get();
+    for (const d of docs.docs) await d.ref.delete();
   }
   await rosterRef.delete();
   return { ok: true };
